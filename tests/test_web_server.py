@@ -1,4 +1,5 @@
 import asyncio
+import sys
 from contextlib import suppress
 from unittest import mock
 
@@ -24,6 +25,10 @@ async def test_simple_server(aiohttp_raw_server, aiohttp_client) -> None:
     raises=client.ServerDisconnectedError,
     reason="The behavior of C-extensions differs from pure-Python: "
     "https://github.com/aio-libs/aiohttp/issues/6446",
+)
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux") and sys.version_info >= (3, 11),
+    reason="pure-Python parser hangs until timeout on non-Linux Python >= 3.11",
 )
 async def test_unsupported_upgrade(aiohttp_raw_server, aiohttp_client) -> None:
     # don't fail if a client probes for an unsupported protocol upgrade

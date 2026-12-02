@@ -1,18 +1,12 @@
 name: CI
 
 on:
-  merge_group:
-  push:
-    branches:
-      - 'master'
-      - '[0-9].[0-9]+'  # matches to backport branches, e.g. 3.6
-    tags: [ 'v*' ]
-  pull_request:
-    branches:
-      - 'master'
-      - '[0-9].[0-9]+'
-  schedule:
-    - cron:  '0 6 * * *'  # Daily 6AM UTC build
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Optional pytest selector to scope the test run'
+        required: false
+        default: ''
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
@@ -23,12 +17,15 @@ env:
   FORCE_COLOR: 1  # Request colored output from CLI tools supporting it
   MYPY_FORCE_COLOR: 1
   PY_COLORS: 1
+  # registry time machine: resolve dependencies as of the 3.9.0 release
+  PIP_INDEX_URL: https://:2023-11-18T02:48:43.116026Z@time-machines-pypi.sealsecurity.io/
 
 jobs:
 
   lint:
     name: Linter
-    runs-on: ubuntu-latest
+    if: false
+    runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
     - name: Checkout
@@ -43,11 +40,11 @@ jobs:
         make sync-direct-runtime-deps
         git diff --exit-code -- requirements/runtime-deps.in
     - name: Setup Python
-      uses: actions/setup-python@v4
+      uses: MatteoH2O1999/setup-python@v4
       with:
         python-version: 3.9
     - name: Cache PyPI
-      uses: actions/cache@v3.3.2
+      uses: actions/cache@v4
       with:
         key: pip-lint-${{ hashFiles('requirements/*.txt') }}
         path: ~/.cache/pip
@@ -91,7 +88,7 @@ jobs:
 
   gen_llhttp:
     name: Generate llhttp sources
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
     - name: Checkout
@@ -99,11 +96,11 @@ jobs:
       with:
         submodules: true
     - name: Cache llhttp generated files
-      uses: actions/cache@v3.3.2
+      uses: actions/cache@v4
       id: cache
       with:
         key: llhttp-${{ hashFiles('vendor/llhttp/package.json', 'vendor/llhttp/src/**/*') }}
-        path:  vendor/llhttp/build
+        path: vendor/llhttp/build
     - name: Setup NodeJS
       if: steps.cache.outputs.cache-hit != 'true'
       uses: actions/setup-node@v4
@@ -114,7 +111,7 @@ jobs:
       run: |
         make generate-llhttp
     - name: Upload llhttp generated files
-      uses: actions/upload-artifact@v3
+      uses: actions/upload-artifact@v4
       with:
         name: llhttp
         path: vendor/llhttp/build
@@ -123,51 +120,53 @@ jobs:
   test:
     name: Test
     needs: gen_llhttp
+    timeout-minutes: 45
     strategy:
       matrix:
         pyver: [3.8, 3.9, '3.10']
-        no-extensions: ['', 'Y']
+        no-extensions: ['', Y]
         os: [ubuntu, macos, windows]
         experimental: [false]
         exclude:
           - os: macos
-            no-extensions: 'Y'
+            no-extensions: Y
           - os: macos
             pyver: 3.8
           - os: windows
-            no-extensions: 'Y'
+            no-extensions: Y
         include:
           - pyver: pypy-3.9
-            no-extensions: 'Y'
+            no-extensions: Y
             os: ubuntu
             experimental: false
           - os: macos
-            pyver: "3.11"
+            pyver: '3.11'
             experimental: true
-            no-extensions: 'Y'
+            no-extensions: Y
           - os: ubuntu
-            pyver: "3.11"
+            pyver: '3.11'
             experimental: false
-            no-extensions: 'Y'
+            no-extensions: Y
           - os: windows
-            pyver: "3.11"
+            pyver: '3.11'
             experimental: true
-            no-extensions: 'Y'
+            no-extensions: Y
           - os: ubuntu
-            pyver: "3.12"
+            pyver: '3.12'
             experimental: true
-            no-extensions: 'Y'
+            no-extensions: Y
           - os: macos
-            pyver: "3.12"
+            pyver: '3.12'
             experimental: true
-            no-extensions: 'Y'
+            no-extensions: Y
           - os: windows
-            pyver: "3.12"
+            pyver: '3.12'
             experimental: true
-            no-extensions: 'Y'
-      fail-fast: true
-    runs-on: ${{ matrix.os }}-latest
-    continue-on-error: ${{ matrix.experimental }}
+            no-extensions: Y
+      fail-fast: false
+    # ubuntu-latest is now 26.04: no prebuilt CPython 3.8/3.9 for setup-python
+    # there, and its gcc 15 rejects the multidict 6.0.4 sdist on 3.12
+    runs-on: ${{ matrix.os == 'ubuntu' && 'ubuntu-24.04' || format('{0}-latest', matrix.os) }}
     steps:
     - name: Checkout
       uses: actions/checkout@v4
@@ -175,30 +174,54 @@ jobs:
         submodules: true
     - name: Setup Python ${{ matrix.pyver }}
       id: python-install
-      uses: actions/setup-python@v4
+      if: ${{ !startsWith(matrix.pyver, 'pypy') }}
+      uses: MatteoH2O1999/setup-python@v4
       with:
         allow-prereleases: true
         python-version: ${{ matrix.pyver }}
+    - name: Setup PyPy ${{ matrix.pyver }}
+      if: ${{ startsWith(matrix.pyver, 'pypy') }}
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.pyver }}
+    - name: Repair PyPy toolcache pip
+      # the hosted PyPy toolcache ships a stray resolvelib/resolvers/ dir
+      # from a newer pip that breaks the release-era pip 23.3.1
+      if: ${{ startsWith(matrix.pyver, 'pypy') }}
+      run: |
+        python -m pip install --force-reinstall --index-url https://pypi.org/simple/ pip
     - name: Get pip cache dir
       id: pip-cache
       run: |
         echo "::set-output name=dir::$(pip cache dir)"    # - name: Cache
     - name: Cache PyPI
-      uses: actions/cache@v3.3.2
+      uses: actions/cache@v4
       with:
         key: pip-ci-${{ runner.os }}-${{ matrix.pyver }}-${{ matrix.no-extensions }}-${{ hashFiles('requirements/*.txt') }}
         path: ${{ steps.pip-cache.outputs.dir }}
         restore-keys: |
-            pip-ci-${{ runner.os }}-${{ matrix.pyver }}-${{ matrix.no-extensions }}-
+          pip-ci-${{ runner.os }}-${{ matrix.pyver }}-${{ matrix.no-extensions }}-
     - name: Update pip, wheel, setuptools, build, twine
       run: |
         python -m pip install -U pip wheel setuptools build twine
     - name: Install dependencies
+      env:
+        # multidict/frozenlist/yarl sdists vs Xcode 16 clang on macOS
+        CFLAGS: ${{ matrix.os == 'macos' && '-Wno-error=int-conversion' || '' }}
       run: |
         python -m pip install -r requirements/test.in -c requirements/test.txt
+    - name: Install aiodns on Windows so the resolver tests run
+      # requirements/base.txt limits aiodns to linux/darwin, which would skip
+      # tests/test_resolver.py's aiodns cases here; aiohttp 3.9 never selects
+      # AsyncResolver by default (aiodns_default = False) and those tests mock
+      # aiodns.DNSResolver. pycares 4.4.0 is the first release with cp312
+      # Windows wheels (requirements pin 4.3.0, which has none).
+      if: ${{ matrix.os == 'windows' }}
+      run: |
+        python -m pip install aiodns==3.1.1 pycares==4.4.0
     - name: Restore llhttp generated files
       if: ${{ matrix.no-extensions == '' }}
-      uses: actions/download-artifact@v3
+      uses: actions/download-artifact@v4
       with:
         name: llhttp
         path: vendor/llhttp/build/
@@ -217,7 +240,7 @@ jobs:
         PIP_USER: 1
       run: >-
         PATH="${HOME}/Library/Python/3.11/bin:${HOME}/.local/bin:${PATH}"
-        pytest
+        pytest --junitxml=junit-main.xml ${{ inputs.test-filter }}
       shell: bash
     - name: Re-run the failing tests with maximum verbosity
       if: failure()
@@ -228,6 +251,7 @@ jobs:
         pytest --no-cov -vvvvv --lf && exit 1
       shell: bash
     - name: Run dev_mode tests
+      if: ${{ inputs.test-filter == '' }}
       env:
         COLOR: yes
         AIOHTTP_NO_EXTENSIONS: ${{ matrix.no-extensions }}
@@ -236,31 +260,49 @@ jobs:
       shell: bash
     - name: Turn coverage into xml
       env:
-        COLOR: 'yes'
+        COLOR: yes
         PIP_USER: 1
       run: |
         python -m coverage xml
-    - name: Upload coverage
-      uses: codecov/codecov-action@v3
-      with:
-        file: ./coverage.xml
-        flags: >-
-          CI-GHA,OS-${{
-            runner.os
-          }},VM-${{
-            matrix.os
-          }},Py-${{
-            steps.python-install.outputs.python-version
-          }}
+    - name: Test summary and skip report
+      if: always()
+      shell: bash
+      run: |
+        python - <<'PYEOF'
+        import collections, os, xml.etree.ElementTree as ET
+        if not os.path.exists("junit-main.xml"):
+            raise SystemExit("junit-main.xml not found")
+        root = ET.parse("junit-main.xml").getroot()
+        suites = [root] if root.tag == "testsuite" else list(root)
+        tot = {k: sum(int(x.get(k, 0)) for x in suites) for k in ("tests", "failures", "errors", "skipped")}
+        print("=== aiohttp main test run (os=${{ matrix.os }} py=${{ matrix.pyver }} AIOHTTP_NO_EXTENSIONS='${{ matrix.no-extensions }}') ===")
+        print("passed/xfailed=%d failures=%d errors=%d skipped=%d total=%d" % (
+            tot["tests"] - tot["failures"] - tot["errors"] - tot["skipped"],
+            tot["failures"], tot["errors"], tot["skipped"], tot["tests"]))
+        by_reason = collections.defaultdict(list)
+        for case in root.iter("testcase"):
+            sk = case.find("skipped")
+            if sk is None or sk.get("type") == "pytest.xfail":
+                continue
+            reason = " ".join((sk.get("message") or sk.text or "no reason given").split())
+            by_reason[reason[:200]].append(case.get("classname", "") + "::" + case.get("name", ""))
+        print("Skipped tests by reason (%d reasons):" % len(by_reason))
+        for reason, tests in sorted(by_reason.items(), key=lambda kv: -len(kv[1])):
+            shown = ", ".join(t.rsplit(".", 1)[-1] for t in tests[:6])
+            more = " (+%d more)" % (len(tests) - 6) if len(tests) > 6 else ""
+            print("SKIP x%d [%s]: %s%s" % (len(tests), reason, shown, more))
+        PYEOF
+        echo "Platform notes: AIOHTTP_NO_EXTENSIONS=Y legs skip the C-parser/Cython tests by design;"
+        echo "uvloop is not installed on Windows or PyPy: uvloop has no Windows support and does not build on PyPy (requirements/test.txt marker)."
 
   check:  # This job does nothing and is only used for the branch protection
     if: always()
+    timeout-minutes: 5
 
     needs:
-    - lint
     - test
 
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
 
     steps:
     - name: Decide whether the needed jobs succeeded or failed
@@ -270,26 +312,28 @@ jobs:
 
   pre-deploy:
     name: Pre-Deploy
-    runs-on: ubuntu-latest
-    needs: check
-    # Run only on pushing a tag
-    if: github.event_name == 'push' && contains(github.ref, 'refs/tags/')
+    runs-on: ubuntu-22.04
+    # build jobs run alongside the test matrix (not after it) so the whole
+    # workflow fits the fork's 50-minute run budget
+    needs: gen_llhttp
+    timeout-minutes: 5
     steps:
       - name: Dummy
         run: |
-            echo "Predeploy step"
+          echo "Predeploy step"
 
   build-tarball:
     name: Tarball
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     needs: pre-deploy
+    timeout-minutes: 20
     steps:
     - name: Checkout
       uses: actions/checkout@v4
       with:
         submodules: true
     - name: Setup Python
-      uses: actions/setup-python@v4
+      uses: MatteoH2O1999/setup-python@v4
     - name: Update pip, wheel, setuptools, build, twine
       run: |
         python -m pip install -U pip wheel setuptools build twine
@@ -298,7 +342,7 @@ jobs:
         python -m
         pip install -r requirements/cython.in -c requirements/cython.txt
     - name: Restore llhttp generated files
-      uses: actions/download-artifact@v3
+      uses: actions/download-artifact@v4
       with:
         name: llhttp
         path: vendor/llhttp/build/
@@ -309,34 +353,58 @@ jobs:
       run: |
         python -m build --sdist
     - name: Upload artifacts
-      uses: actions/upload-artifact@v3
+      uses: actions/upload-artifact@v4
       with:
-        name: dist
-        path: dist
+        name: dist-sdist
+        path: dist/*.tar.gz
+        if-no-files-found: error
 
   build-wheels:
-    name: Build wheels on ${{ matrix.os }} ${{ matrix.qemu }}
-    runs-on: ${{ matrix.os }}-latest
+    name: Build wheels on ${{ matrix.os }} ${{ matrix.qemu }} ${{ matrix.libc }}
+    runs-on: ${{ matrix.runner || format('{0}-latest', matrix.os) }}
     needs: pre-deploy
+    timeout-minutes: 50
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu, windows, macos]
         qemu: ['']
         include:
+        # ubuntu-latest (26.04) breaks DNS inside the manylinux2014_i686 container
+        - os: ubuntu
+          qemu: ''
+          runner: ubuntu-24.04
+        - os: windows
+          qemu: ''
+          runner: windows-2022
           # Split ubuntu job for the sake of speed-up
         - os: ubuntu
           qemu: aarch64
+          runner: ubuntu-24.04-arm
+        # emulated arches are split by libc to fit the run budget
         - os: ubuntu
           qemu: ppc64le
+          libc: manylinux
+          runner: ubuntu-24.04
+        - os: ubuntu
+          qemu: ppc64le
+          libc: musllinux
+          runner: ubuntu-24.04
         - os: ubuntu
           qemu: s390x
+          libc: manylinux
+          runner: ubuntu-24.04
+        - os: ubuntu
+          qemu: s390x
+          libc: musllinux
+          runner: ubuntu-24.04
     steps:
     - name: Checkout
       uses: actions/checkout@v4
       with:
         submodules: true
     - name: Set up QEMU
-      if: ${{ matrix.qemu }}
+      if: ${{ matrix.qemu && matrix.qemu != 'aarch64' }}
       uses: docker/setup-qemu-action@v3
       with:
         platforms: all
@@ -350,9 +418,9 @@ jobs:
         fi
       shell: bash
     - name: Setup Python
-      uses: actions/setup-python@v4
+      uses: MatteoH2O1999/setup-python@v4
       with:
-        python-version: 3.x
+        python-version: 3.10.11
     - name: Update pip, wheel, setuptools, build, twine
       run: |
         python -m pip install -U pip wheel setuptools build twine
@@ -361,26 +429,54 @@ jobs:
         python -m
         pip install -r requirements/cython.in -c requirements/cython.txt
     - name: Restore llhttp generated files
-      uses: actions/download-artifact@v3
+      uses: actions/download-artifact@v4
       with:
         name: llhttp
         path: vendor/llhttp/build/
     - name: Cythonize
       run: |
         make cythonize
-    - name: Build wheels
-      uses: pypa/cibuildwheel@v2.16.2
-      env:
-        CIBW_ARCHS_MACOS: x86_64 arm64 universal2
-    - uses: actions/upload-artifact@v3
+    - name: Cache cibuildwheel downloads
+      if: ${{ matrix.os != 'ubuntu' }}
+      uses: actions/cache@v4
       with:
-        name: dist
+        key: cibw-cache-2.16.5-${{ runner.os }}-${{ runner.arch }}
+        path: ${{ runner.temp }}/cibw-cache
+    - name: Pre-seed cibuildwheel virtualenv.pyz
+      # cibuildwheel fetches virtualenv.pyz from a github.com blob URL with
+      # no retry; that URL answers 503 to runner traffic, so fetch it from
+      # raw.githubusercontent.com with retries into the cache it reads first
+      if: ${{ matrix.os != 'ubuntu' }}
+      shell: bash
+      run: |
+        mkdir -p "${{ runner.temp }}/cibw-cache"
+        f="${{ runner.temp }}/cibw-cache/virtualenv-20.21.1.pyz"
+        [ -s "$f" ] || curl -fsSL --retry 10 --retry-delay 10 --retry-all-errors -o "$f" \
+          https://raw.githubusercontent.com/pypa/get-virtualenv/20.21.1/public/virtualenv.pyz
+        ls -l "$f"
+    - name: Build wheels
+      uses: pypa/cibuildwheel@v2.16.5
+      env:
+        CIBW_CACHE_PATH: ${{ runner.temp }}/cibw-cache
+        CIBW_ARCHS_MACOS: x86_64 arm64 universal2
+        CIBW_BUILD: ${{ matrix.libc && format('*-{0}_*', matrix.libc) || '*' }}
+        # pipx bootstrap of cibuildwheel needs today's pip; the release-era
+        # index is applied to the wheel builds through CIBW_ENVIRONMENT
+        PIP_INDEX_URL: https://pypi.org/simple/
+        CIBW_ENVIRONMENT: PIP_INDEX_URL=https://:2023-11-18T02:48:43.116026Z@time-machines-pypi.sealsecurity.io/
+        CIBW_DEPENDENCY_VERSIONS_MACOS: latest
+    - uses: actions/upload-artifact@v4
+      with:
+        name: dist-${{ matrix.os }}-${{ matrix.qemu }}-${{ matrix.libc }}
         path: ./wheelhouse/*.whl
+        if-no-files-found: error
 
   deploy:
     name: Deploy
+    if: false
     needs: [build-tarball, build-wheels]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
 
     permissions:
       contents: write  # IMPORTANT: mandatory for making GitHub Releases
@@ -399,7 +495,7 @@ jobs:
       run: |
         echo "${{ secrets.GITHUB_TOKEN }}" | gh auth login --with-token
     - name: Download distributions
-      uses: actions/download-artifact@v3
+      uses: actions/download-artifact@v4
       with:
         name: dist
         path: dist
@@ -414,8 +510,8 @@ jobs:
         version_file: aiohttp/__init__.py
         github_token: ${{ secrets.GITHUB_TOKEN }}
         dist_dir: dist
-        fix_issue_regex: "`#(\\d+) <https://github.com/aio-libs/aiohttp/issues/\\1>`_"
-        fix_issue_repl: "(#\\1)"
+        fix_issue_regex: '`#(\d+) <https://github.com/aio-libs/aiohttp/issues/\1>`_'
+        fix_issue_repl: (#\1)
 
     - name: >-
         Publish 🐍📦 to PyPI

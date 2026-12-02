@@ -8,6 +8,11 @@ import pytest
 import python_on_whales
 from pytest import TempPathFactory
 
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="autobahn-testsuite is a Linux container image; Windows runners only run Windows containers",
+)
+
 
 @pytest.fixture(scope="session")
 def report_dir(tmp_path_factory: TempPathFactory) -> Path:
